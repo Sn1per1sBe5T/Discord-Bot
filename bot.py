@@ -455,11 +455,16 @@ async def translate(
         )
     except Exception:
         await interaction.followup.send("번역에 실패했어요. 잠시 후 다시 시도해주세요.")
-
+_synced = false
 
 @bot.event
 async def on_ready():
-    await bot.tree.sync()  # 슬래시 명령어 등록
+    global _synced
+
+    if not _synced:
+        await bot.tree.sync()
+        _synced = True
+
     print(f"로그인 완료: {bot.user} (ID: {bot.user.id})")
 
 
