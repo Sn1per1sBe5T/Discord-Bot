@@ -1071,6 +1071,37 @@ def do_bonus(g: dict, user_id):
     return True, f"지원금 {fmt_won(DAILY_BONUS)}을 받았어요. 보유 현금: {fmt_won(p['cash'])}"
 
 
+def do_give_money(g: dict, user_id, amount: int) -> int:
+    """관리자가 돈을 줘요. 처음 쓰는 사람이면 시작 자금과 함께 계정이 만들어져요."""
+    p = ensure_player(g, user_id)
+    p["cash"] += amount
+    return p["cash"]
+
+
+def do_take_money(g: dict, user_id, amount: int):
+    """관리자가 돈을 빼요. 가진 돈보다 많으면 있는 만큼만 빼요.
+    (실제로 뺀 금액, 뺀 뒤 현금)을 돌려줘요."""
+    p = ensure_player(g, user_id)
+    taken = min(amount, p["cash"])
+    p["cash"] -= taken
+    return taken, p["cash"]
+
+
+def do_transfer(g: dict, from_id, to_id, amount: int):
+    """유저끼리 송금해요. 성공하면 (보낸 사람 현금, 받은 사람 현금)을 돌려줘요."""
+    sender = ensure_player(g, from_id)
+    if amount > sender["cash"]:
+        return False, (
+            f"돈이 부족해요. (보내려는 금액 {fmt_won(amount)}, 보유 {fmt_won(sender['cash'])})"
+        )
+    receiver = g["players"].get(str(to_id))
+    if receiver is None:
+        return False, "받는 사람이 아직 주식 게임에 참여하지 않았어요. `/내주식`으로 먼저 시작하게 해주세요."
+    sender["cash"] -= amount
+    receiver["cash"] += amount
+    return True, (sender["cash"], receiver["cash"])
+
+
 @tasks.loop(minutes=STOCK_TICK_MINUTES)
 async def stock_tick():
     try:
@@ -1264,6 +1295,100 @@ async def stock_bonus(interaction: discord.Interaction):
     if ok:
         save_stock_data(data)
     await interaction.response.send_message(msg, ephemeral=not ok)
+
+
+# 관리자: 돈 주기 /돈주기 @멤버 금액
+@bot.tree.command(name="돈주기", description="멤버에게 돈을 줍니다 (관리자)")
+@app_commands.describe(member="돈을 줄 멤버", amount="줄 금액")
+@app_commands.default_permissions(administrator=True)
+async def give_money(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: app_commands.Range[int, 1, 1_000_000_000],
+):
+    if member.bot:
+        await interaction.response.send_message("봇에게는 줄 수 없어요.", ephemeral=True)
+        return
+    data = load_stock_data()
+    g = ensure_guild(data, interaction.guild_id)
+    cash = do_give_money(g, member.id, amount)
+    save_stock_data(data)
+    await interaction.response.send_message(
+        f"{member.mention}님에게 {fmt_won(amount)}을 줬어요. 보유 현금: {fmt_won(cash)}"
+    )
+
+
+# 관리자: 돈 빼기 /돈빼기 @멤버 금액  (가진 돈보다 많으면 있는 만큼만 빼요)
+@bot.tree.command(name="돈빼기", description="멤버의 돈을 뺍니다 (관리자)")
+@app_commands.describe(member="돈을 뺄 멤버", amount="뺄 금액")
+@app_commands.default_permissions(administrator=True)
+async def take_money(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: app_commands.Range[int, 1, 1_000_000_000],
+):
+    if member.bot:
+        await interaction.response.send_message("봇에게는 돈이 없어요.", ephemeral=True)
+        return
+    data = load_stock_data()
+    g = ensure_guild(data, interaction.guild_id)
+    taken, cash = do_take_money(g, member.id, amount)
+    save_stock_data(data)
+    if taken < amount:
+        msg = f"{member.mention}님의 돈이 {fmt_won(amount)}밖에 없어서 {fmt_won(taken)}만 뺐어요."
+    else:
+        msg = f"{member.mention}님의 돈을 {fmt_won(taken)} 빼앗어요."
+    await interaction.response.send_message(f"{msg} 남은 현금: {fmt_won(cash)}")
+
+
+# 관리자: 돈 바꾸기(정확히 설정) /돈설정 @멤버 금액
+@bot.tree.command(name="돈설정", description="멤버의 현금을 정확한 금액으로 바꿉니다 (관리자)")
+@app_commands.describe(member="설정할 멤버", amount="바꿀 현금 금액")
+@app_commands.default_permissions(administrator=True)
+async def set_money(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: app_commands.Range[int, 0, 1_000_000_000],
+):
+    if member.bot:
+        await interaction.response.send_message("봇에게는 돈이 없어요.", ephemeral=True)
+        return
+    data = load_stock_data()
+    g = ensure_guild(data, interaction.guild_id)
+    p = ensure_player(g, member.id)
+    p["cash"] = amount
+    save_stock_data(data)
+    await interaction.response.send_message(
+        f"{member.mention}님의 현금을 {fmt_won(amount)}으로 바꿨어요."
+    )
+
+
+# 유저끼리 송금: /송금 @멤버 금액
+@bot.tree.command(name="송금", description="다른 사람에게 내 현금을 보냅니다")
+@app_commands.describe(member="보낼 멤버", amount="보낼 금액")
+async def transfer(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: app_commands.Range[int, 1, 1_000_000_000],
+):
+    if member.bot:
+        await interaction.response.send_message("봇에게는 보낼 수 없어요.", ephemeral=True)
+        return
+    if member.id == interaction.user.id:
+        await interaction.response.send_message("자기 자신에게는 보낼 수 없어요.", ephemeral=True)
+        return
+    data = load_stock_data()
+    g = ensure_guild(data, interaction.guild_id)
+    ok, result = do_transfer(g, interaction.user.id, member.id, amount)
+    if not ok:
+        await interaction.response.send_message(result, ephemeral=True)
+        return
+    sender_cash, receiver_cash = result
+    save_stock_data(data)
+    await interaction.response.send_message(
+        f"{interaction.user.mention}님 -> {member.mention}님께 {fmt_won(amount)}을 보냈어요.\n"
+        f"보낸 사람 현금: {fmt_won(sender_cash)} / 받은 사람 현금: {fmt_won(receiver_cash)}"
+    )
 
 
 # 관리자: 종목 추가 /종목추가 이름 가격 [변동폭]
