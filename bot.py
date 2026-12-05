@@ -455,7 +455,7 @@ async def translate(
         )
     except Exception:
         await interaction.followup.send("번역에 실패했어요. 잠시 후 다시 시도해주세요.")
-_synced = false
+_synced = False
 
 @bot.event
 async def on_ready():
