@@ -1304,10 +1304,13 @@ async def stock_bonus(interaction: discord.Interaction):
 async def give_money(
     interaction: discord.Interaction,
     member: discord.Member,
-    amount: app_commands.Range[int, 1, 1_000_000_000],
+    amount: int,
 ):
     if member.bot:
         await interaction.response.send_message("봇에게는 줄 수 없어요.", ephemeral=True)
+        return
+    if amount < 1:
+        await interaction.response.send_message("금액은 1원 이상이어야 해요.", ephemeral=True)
         return
     data = load_stock_data()
     g = ensure_guild(data, interaction.guild_id)
@@ -1325,10 +1328,13 @@ async def give_money(
 async def take_money(
     interaction: discord.Interaction,
     member: discord.Member,
-    amount: app_commands.Range[int, 1, 1_000_000_000],
+    amount: int,
 ):
     if member.bot:
         await interaction.response.send_message("봇에게는 돈이 없어요.", ephemeral=True)
+        return
+    if amount < 1:
+        await interaction.response.send_message("금액은 1원 이상이어야 해요.", ephemeral=True)
         return
     data = load_stock_data()
     g = ensure_guild(data, interaction.guild_id)
@@ -1348,10 +1354,13 @@ async def take_money(
 async def set_money(
     interaction: discord.Interaction,
     member: discord.Member,
-    amount: app_commands.Range[int, 0, 1_000_000_000],
+    amount: int,
 ):
     if member.bot:
         await interaction.response.send_message("봇에게는 돈이 없어요.", ephemeral=True)
+        return
+    if amount < 0:
+        await interaction.response.send_message("금액은 0원 이상이어야 해요.", ephemeral=True)
         return
     data = load_stock_data()
     g = ensure_guild(data, interaction.guild_id)
@@ -1369,10 +1378,13 @@ async def set_money(
 async def transfer(
     interaction: discord.Interaction,
     member: discord.Member,
-    amount: app_commands.Range[int, 1, 1_000_000_000],
+    amount: int,
 ):
     if member.bot:
         await interaction.response.send_message("봇에게는 보낼 수 없어요.", ephemeral=True)
+        return
+    if amount < 1:
+        await interaction.response.send_message("금액은 1원 이상이어야 해요.", ephemeral=True)
         return
     if member.id == interaction.user.id:
         await interaction.response.send_message("자기 자신에게는 보낼 수 없어요.", ephemeral=True)
