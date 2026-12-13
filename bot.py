@@ -1158,6 +1158,20 @@ async def stock_tick():
         print(f"주가 갱신 중 오류: {e}")
 
 
+def stock_next_change_text() -> str:
+    nxt = stock_tick.next_iteration
+    if nxt is None:
+        return f"가격은 {STOCK_TICK_MINUTES}분마다 바뀌어요."
+    remaining = (nxt - discord.utils.utcnow()).total_seconds()
+    if remaining < 0:
+        remaining = 0
+    total = int(remaining)
+    m, s = divmod(total, 60)
+    if m > 0:
+        return f"가격은 {STOCK_TICK_MINUTES}분마다 바뀌어요. (다음 변동까지 {m}분 {s}초)"
+    return f"가격은 {STOCK_TICK_MINUTES}분마다 바뀌어요. (다음 변동까지 {s}초)"
+
+
 async def stock_autocomplete(interaction: discord.Interaction, current: str):
     g = ensure_guild(load_stock_data(), interaction.guild_id)
     names = [n for n in g["stocks"] if current in n][:25]
@@ -1177,7 +1191,7 @@ async def stock_list(interaction: discord.Interaction):
             value=f"{fmt_won(st['price'])}\n{change_text(st)}\n{sparkline(st['history'][-12:])}",
             inline=True,
         )
-    footer = f"가격은 {STOCK_TICK_MINUTES}분마다 바뀌어요."
+    footer = stock_next_change_text()
     if g.get("last_event"):
         footer += f" 최근 소식: {g['last_event']}"
     embed.set_footer(text=footer)
