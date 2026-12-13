@@ -4,18 +4,38 @@ import os
 
 app = Flask(__name__)
 
+
 @app.route("/")
 def home():
-    return "Bot is running!"
+    # UptimeRobot/Render 헬스 체크용. 웹 서버가 살아 있어도 디스코드 연결은 별개예요.
+    b = globals().get("bot")
+    if b is not None and hasattr(b, "is_ready") and b.is_ready():
+        latency_ms = round(b.latency * 1000)
+        guilds = len(b.guilds)
+        return f"OK: Discord bot online as {b.user} (guilds={guilds}, latency={latency_ms}ms)", 200
+    return (
+        "WARN: web server is up, but Discord bot is NOT connected. "
+        "Check Render logs, DISCORD_TOKEN, and Privileged Gateway Intents "
+        "(MESSAGE CONTENT, SERVER MEMBERS) in Discord Developer Portal.",
+        200,
+    )
+
+
+@app.route("/health")
+def health():
+    return home()
+
 
 def run_web():
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+
 
 Thread(target=run_web, daemon=True).start()
 import asyncio
 import io
 import json
 import os
+import platform
 import random
 import re
 import time
@@ -457,12 +477,32 @@ async def translate(
         await interaction.followup.send("번역에 실패했어요. 잠시 후 다시 시도해주세요.")
 _synced = False
 
+
+@bot.event
+async def on_connect():
+    print("Discord gateway에 연결됐어요.")
+
+
+@bot.event
+async def on_disconnect():
+    print("Discord 연결이 끊어졌어요. (자동 재연결 시도 중)")
+
+
+@bot.event
+async def on_resumed():
+    print("Discord 연결이 복구됐어요.")
+
+
 @bot.event
 async def on_ready():
     global _synced
 
     if not _synced:
-        await bot.tree.sync()
+        try:
+            await asyncio.wait_for(bot.tree.sync(), timeout=60)
+            print("슬래시 명령어 동기화 완료.")
+        except Exception as e:
+            print(f"슬래시 명령어 동기화 실패(봇은 계속 동작해요): {e}")
         _synced = True
 
     print(f"로그인 완료: {bot.user} (ID: {bot.user.id})")
@@ -1525,4 +1565,281 @@ async def on_member_join(member: discord.Member):
         await channel.send(f"{member.mention}님, 서버에 오신 것을 환영합니다!")
 
 
-bot.run(TOKEN)
+# ===== 개발자 모드 =====
+# Render 환경변수 DEV_PASSWORD 에 비밀번호를 설정하세요.
+# /개발자로그인 으로 비밀번호를 맞추면 개발자 패널(숨겨진 기능)이 열립니다.
+DEV_PASSWORD = os.getenv("DEV_PASSWORD", "")
+DEV_USERS: set[int] = set()  # 로그인한 개발자(user id). 봇 재시작 시 초기화.
+BOT_STARTED_AT = time.time()
+
+
+def is_dev(user_id: int) -> bool:
+    return user_id in DEV_USERS
+
+
+def dev_required_message() -> str:
+    return "🔒 개발자 모드가 필요해요. `/개발자로그인`으로 비밀번호를 입력하세요."
+
+
+def format_uptime(seconds: float) -> str:
+    s = int(seconds)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}일")
+    if h:
+        parts.append(f"{h}시간")
+    if m:
+        parts.append(f"{m}분")
+    parts.append(f"{s}초")
+    return " ".join(parts)
+
+
+def build_dev_panel_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🛠️ 개발자 패널",
+        description="숨겨진 개발자 기능입니다. 아래 버튼으로 실행하세요.",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="📊 봇 상태", value="서버 수, 지연시간, 업타임 확인", inline=False)
+    embed.add_field(name="📋 서버 목록", value="봇이 들어가 있는 서버 목록 확인", inline=False)
+    embed.add_field(name="🔄 명령어 동기화", value="슬래시 명령어를 다시 동기화", inline=False)
+    embed.add_field(name="📢 채널 메시지 보내기", value="지정한 채널에 봇으로 메시지 전송", inline=False)
+    embed.add_field(name="💰 현금 설정", value="특정 유저의 현금을 설정 (서버/유저 ID 필요)", inline=False)
+    embed.add_field(name="🚪 로그아웃", value="개발자 모드 해제", inline=False)
+    embed.set_footer(text="이 패널은 본인에게만 보입니다. 비밀번호를 아는 사람은 누구나 로그인할 수 있어요.")
+    return embed
+
+
+class DevSendMessageModal(discord.ui.Modal, title="채널 메시지 보내기"):
+    channel_id = discord.ui.TextInput(
+        label="채널 ID",
+        placeholder="메시지를 보낼 채널 ID",
+        required=True,
+        max_length=30,
+    )
+    content = discord.ui.TextInput(
+        label="메시지 내용",
+        style=discord.TextStyle.paragraph,
+        placeholder="보낼 메시지",
+        required=True,
+        max_length=2000,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_dev(interaction.user.id):
+            await interaction.response.send_message(dev_required_message(), ephemeral=True)
+            return
+        raw = str(self.channel_id.value).strip()
+        if not raw.isdigit():
+            await interaction.response.send_message("채널 ID는 숫자여야 해요.", ephemeral=True)
+            return
+        channel = bot.get_channel(int(raw))
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(raw))
+            except Exception:
+                channel = None
+        if channel is None or not hasattr(channel, "send"):
+            await interaction.response.send_message("채널을 찾을 수 없거나 메시지를 보낼 수 없는 채널이에요.", ephemeral=True)
+            return
+        try:
+            await channel.send(str(self.content.value))
+        except discord.Forbidden:
+            await interaction.response.send_message("권한이 없어서 메시지를 못 보냈어요.", ephemeral=True)
+            return
+        except discord.HTTPException as e:
+            await interaction.response.send_message(f"메시지 전송 실패: {e}", ephemeral=True)
+            return
+        await interaction.response.send_message(f"✅ <#{channel.id}> 채널에 메시지를 보냈어요.", ephemeral=True)
+
+
+class DevSetCashModal(discord.ui.Modal, title="현금 설정 (개발자)"):
+    guild_id = discord.ui.TextInput(
+        label="서버 ID",
+        placeholder="대상 서버 ID",
+        required=True,
+        max_length=30,
+    )
+    user_id = discord.ui.TextInput(
+        label="유저 ID",
+        placeholder="대상 유저 ID",
+        required=True,
+        max_length=30,
+    )
+    amount = discord.ui.TextInput(
+        label="설정할 현금 금액",
+        placeholder="예: 1000000",
+        required=True,
+        max_length=20,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_dev(interaction.user.id):
+            await interaction.response.send_message(dev_required_message(), ephemeral=True)
+            return
+        gid_raw = str(self.guild_id.value).strip()
+        uid_raw = str(self.user_id.value).strip()
+        amount_raw = str(self.amount.value).strip().replace(",", "")
+        if not gid_raw.isdigit() or not uid_raw.isdigit():
+            await interaction.response.send_message("서버 ID와 유저 ID는 숫자여야 해요.", ephemeral=True)
+            return
+        try:
+            amount_val = int(amount_raw)
+        except ValueError:
+            await interaction.response.send_message("금액은 정수여야 해요.", ephemeral=True)
+            return
+        if amount_val < 0:
+            await interaction.response.send_message("금액은 0 이상이어야 해요.", ephemeral=True)
+            return
+        data = load_stock_data()
+        g = ensure_guild(data, int(gid_raw))
+        p = ensure_player(g, int(uid_raw))
+        p["cash"] = amount_val
+        save_stock_data(data)
+        await interaction.response.send_message(
+            f"✅ 서버 `{gid_raw}` / 유저 <@{uid_raw}> (`{uid_raw}`)의 현금을 {fmt_won(amount_val)}으로 설정했어요.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class DevLoginModal(discord.ui.Modal, title="개발자 로그인"):
+    password = discord.ui.TextInput(
+        label="비밀번호",
+        placeholder="개발자 비밀번호를 입력하세요",
+        required=True,
+        max_length=100,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not DEV_PASSWORD:
+            await interaction.response.send_message(
+                "❌ 개발자 비밀번호가 설정되지 않았어요. Render 환경변수 `DEV_PASSWORD`를 설정한 뒤 다시 시도하세요.",
+                ephemeral=True,
+            )
+            return
+        if str(self.password.value).strip() != DEV_PASSWORD:
+            await interaction.response.send_message("❌ 비밀번호가 틀렸어요.", ephemeral=True)
+            return
+        DEV_USERS.add(interaction.user.id)
+        await interaction.response.send_message(
+            "✅ 개발자 모드가 활성화됐어요. 아래 패널에서 숨겨진 기능을 사용할 수 있어요.",
+            embed=build_dev_panel_embed(),
+            view=DevPanelView(),
+            ephemeral=True,
+        )
+
+
+class DevPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=600)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_dev(interaction.user.id):
+            await interaction.response.send_message(dev_required_message(), ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="봇 상태", style=discord.ButtonStyle.secondary, emoji="📊")
+    async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uptime = format_uptime(time.time() - BOT_STARTED_AT)
+        latency = round(bot.latency * 1000)
+        guilds = len(bot.guilds)
+        users = sum((g.member_count or 0) for g in bot.guilds)
+        embed = discord.Embed(title="📊 봇 상태", color=discord.Color.green())
+        embed.add_field(name="상태", value="온라인" if bot.is_ready() else "연결 중", inline=True)
+        embed.add_field(name="지연시간", value=f"{latency}ms", inline=True)
+        embed.add_field(name="업타임", value=uptime, inline=True)
+        embed.add_field(name="서버 수", value=str(guilds), inline=True)
+        embed.add_field(name="서버 멤버 합계", value=str(users), inline=True)
+        embed.add_field(name="개발자 로그인 수", value=str(len(DEV_USERS)), inline=True)
+        embed.add_field(name="Python", value=platform.python_version(), inline=True)
+        embed.add_field(name="discord.py", value=discord.__version__, inline=True)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="서버 목록", style=discord.ButtonStyle.secondary, emoji="📋")
+    async def guilds_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not bot.guilds:
+            await interaction.response.send_message("참여 중인 서버가 없어요.", ephemeral=True)
+            return
+        lines = []
+        for g in bot.guilds[:30]:
+            lines.append(f"- {g.name} (`{g.id}`) / 멤버 {g.member_count or '?'}명")
+        text = "\n".join(lines)
+        if len(bot.guilds) > 30:
+            text += f"\n... 외 {len(bot.guilds) - 30}개"
+        embed = discord.Embed(title="📋 서버 목록", description=text[:3900], color=discord.Color.blurple())
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="명령어 동기화", style=discord.ButtonStyle.primary, emoji="🔄")
+    async def sync_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            synced = await asyncio.wait_for(bot.tree.sync(), timeout=60)
+            await interaction.followup.send(f"✅ 슬래시 명령어 {len(synced)}개 동기화 완료.", ephemeral=True)
+        except Exception as e:
+            await interaction.followup.send(f"❌ 동기화 실패: {e}", ephemeral=True)
+
+    @discord.ui.button(label="채널 메시지 보내기", style=discord.ButtonStyle.secondary, emoji="📢")
+    async def send_msg_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(DevSendMessageModal())
+
+    @discord.ui.button(label="현금 설정", style=discord.ButtonStyle.secondary, emoji="💰")
+    async def set_cash_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(DevSetCashModal())
+
+    @discord.ui.button(label="로그아웃", style=discord.ButtonStyle.danger, emoji="🚪")
+    async def logout_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        DEV_USERS.discard(interaction.user.id)
+        await interaction.response.send_message("✅ 개발자 모드를 로그아웃했어요.", ephemeral=True)
+
+
+@bot.tree.command(name="개발자로그인", description="개발자 비밀번호를 입력해 개발자 모드를 엽니다")
+async def dev_login(interaction: discord.Interaction):
+    if not DEV_PASSWORD:
+        await interaction.response.send_message(
+            "❌ 개발자 비밀번호가 설정되지 않았어요. Render 환경변수 `DEV_PASSWORD`를 설정한 뒤 다시 시도하세요.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.send_modal(DevLoginModal())
+
+
+@bot.tree.command(name="개발자패널", description="개발자 패널을 엽니다 (로그인 필요)")
+async def dev_panel(interaction: discord.Interaction):
+    if not is_dev(interaction.user.id):
+        await interaction.response.send_message(dev_required_message(), ephemeral=True)
+        return
+    await interaction.response.send_message(
+        embed=build_dev_panel_embed(),
+        view=DevPanelView(),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="개발자로그아웃", description="개발자 모드를 해제합니다")
+async def dev_logout(interaction: discord.Interaction):
+    if not is_dev(interaction.user.id):
+        await interaction.response.send_message("개발자 모드로 로그인되어 있지 않아요.", ephemeral=True)
+        return
+    DEV_USERS.discard(interaction.user.id)
+    await interaction.response.send_message("✅ 개발자 모드를 로그아웃했어요.", ephemeral=True)
+
+
+if __name__ == "__main__":
+    try:
+        bot.run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        raise SystemExit(
+            "오류: Discord Developer Portal에서 Privileged Gateway Intents를 켜야 해요.\n"
+            "https://discord.com/developers/applications -> 봇 선택 -> Bot -> Privileged Gateway Intents\n"
+            "필요한 항목: MESSAGE CONTENT INTENT, SERVER MEMBERS INTENT"
+        )
+    except discord.LoginFailure:
+        raise SystemExit(
+            "오류: DISCORD_TOKEN이 잘못됐어요. Render 환경변수의 토큰이 맞는지, "
+            "Discord Developer Portal에서 토큰을 재발급했다면 새 토큰으로 바꿨는지 확인하세요."
+        )
