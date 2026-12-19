@@ -32,6 +32,7 @@ def run_web():
 
 Thread(target=run_web, daemon=True).start()
 import asyncio
+import html
 import io
 import json
 import os
@@ -455,6 +456,8 @@ LANGS = {
 GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 # Google이 특정 클라이언트 식별자를 제한하는 경우를 대비해 순서대로 시도해요.
 GOOGLE_TRANSLATE_CLIENTS = ("dict-chrome-ex", "at", "gtx")
+MYMEMORY_TRANSLATE_URL = "https://api.mymemory.translated.net/get"
+MYMEMORY_MAX_BYTES = 500
 
 
 def parse_google_translation(data) -> str:
@@ -492,6 +495,36 @@ async def translate_with_google(
     return parse_google_translation(data)
 
 
+async def translate_with_mymemory(
+    session: aiohttp.ClientSession, text: str, target: str
+) -> str:
+    if len(text.encode("utf-8")) > MYMEMORY_MAX_BYTES:
+        raise ValueError("입력이 MyMemory의 요청 길이 제한을 넘었습니다.")
+
+    target = "he" if target == "iw" else target
+    params = {"q": text, "langpair": f"autodetect|{target}"}
+    async with session.get(MYMEMORY_TRANSLATE_URL, params=params) as response:
+        if response.status != 200:
+            raise RuntimeError(f"MyMemory HTTP {response.status}")
+        data = await response.json(content_type=None)
+
+    if not isinstance(data, dict) or str(data.get("responseStatus")) != "200":
+        status = data.get("responseStatus") if isinstance(data, dict) else "invalid response"
+        raise RuntimeError(f"MyMemory responseStatus {status}")
+    response_data = data.get("responseData")
+    translated = response_data.get("translatedText") if isinstance(response_data, dict) else None
+    if not isinstance(translated, str) or not translated.strip():
+        raise ValueError("MyMemory 번역 결과가 비어 있습니다.")
+    return html.unescape(translated).strip()
+
+
+def translation_error_summary(error: Exception) -> str:
+    # HTTP 상태 코드는 남기되 요청 URL/원문은 로그에 기록하지 않아요.
+    if isinstance(error, RuntimeError):
+        return str(error)
+    return type(error).__name__
+
+
 async def translate_text(text: str, target: str) -> str:
     timeout = aiohttp.ClientTimeout(total=10, connect=5)
     headers = {"User-Agent": "DiscordBot/1.0"}
@@ -500,10 +533,22 @@ async def translate_text(text: str, target: str) -> str:
             try:
                 return await translate_with_google(session, text, target, client)
             except Exception as error:
-                # 원문은 로그에 남기지 않고 실패 종류만 기록해요.
-                print(f"Google 번역 실패 (client={client}): {type(error).__name__}")
+                print(
+                    f"Google 번역 실패 (client={client}): "
+                    f"{translation_error_summary(error)}"
+                )
 
-    raise RuntimeError("Google 번역 서버를 사용할 수 없습니다.")
+        if len(text.encode("utf-8")) <= MYMEMORY_MAX_BYTES:
+            try:
+                return await translate_with_mymemory(session, text, target)
+            except Exception as error:
+                print(f"MyMemory 번역 실패: {translation_error_summary(error)}")
+        else:
+            print(
+                f"MyMemory 대체 번역 생략: 입력이 {MYMEMORY_MAX_BYTES} UTF-8 바이트를 초과합니다."
+            )
+
+    raise RuntimeError("사용 가능한 번역 서버를 사용할 수 없습니다.")
 
 
 def split_discord_message(text: str, limit: int = 1900) -> list[str]:
@@ -534,9 +579,9 @@ async def translate(
     try:
         result = await translate_text(text, language.value)
     except Exception:
-        print("번역에 실패했습니다: Google 번역 서버에 연결할 수 없습니다.")
+        print("번역에 실패했습니다: Google/MyMemory 번역 서버를 사용할 수 없습니다.")
         await interaction.followup.send(
-            "번역 서버에 연결하지 못했어요. 잠시 후 다시 시도해주세요.",
+            "번역 서버에 연결하지 못했어요. 잠시 후 다시 시도하거나 짧은 문장으로 입력해주세요.",
             ephemeral=True,
         )
         return
