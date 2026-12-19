@@ -452,6 +452,76 @@ LANGS = {
 }
 
 
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+# Google이 특정 클라이언트 식별자를 제한하는 경우를 대비해 순서대로 시도해요.
+GOOGLE_TRANSLATE_CLIENTS = ("dict-chrome-ex", "at", "gtx")
+
+
+def parse_google_translation(data) -> str:
+    """Google 응답의 번역 구간을 검사하고 한 문자열로 합쳐요."""
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        raise ValueError("Google 번역 응답 형식이 올바르지 않습니다.")
+    parts = [
+        segment[0]
+        for segment in data[0]
+        if isinstance(segment, list)
+        and segment
+        and isinstance(segment[0], str)
+        and segment[0]
+    ]
+    result = "".join(parts).strip()
+    if not result:
+        raise ValueError("번역 결과가 비어 있습니다.")
+    return result
+
+
+async def translate_with_google(
+    session: aiohttp.ClientSession, text: str, target: str, client: str
+) -> str:
+    params = {
+        "client": client,
+        "sl": "auto",
+        "tl": target,
+        "dt": "t",
+        "q": text,
+    }
+    async with session.get(GOOGLE_TRANSLATE_URL, params=params) as response:
+        if response.status != 200:
+            raise RuntimeError(f"Google HTTP {response.status}")
+        data = await response.json(content_type=None)
+    return parse_google_translation(data)
+
+
+async def translate_text(text: str, target: str) -> str:
+    timeout = aiohttp.ClientTimeout(total=10, connect=5)
+    headers = {"User-Agent": "DiscordBot/1.0"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for client in GOOGLE_TRANSLATE_CLIENTS:
+            try:
+                return await translate_with_google(session, text, target, client)
+            except Exception as error:
+                # 원문은 로그에 남기지 않고 실패 종류만 기록해요.
+                print(f"Google 번역 실패 (client={client}): {type(error).__name__}")
+
+    raise RuntimeError("Google 번역 서버를 사용할 수 없습니다.")
+
+
+def split_discord_message(text: str, limit: int = 1900) -> list[str]:
+    """Discord의 2,000자 메시지 제한 안에 결과를 나눠 담아요."""
+    chunks = []
+    while len(text) > limit:
+        split_at = text.rfind("\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = text.rfind(" ", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 @bot.tree.command(name="번역", description="입력한 글을 원하는 언어로 번역합니다")
 @app_commands.describe(text="번역할 내용", language="번역할 언어")
 @app_commands.choices(
@@ -460,21 +530,24 @@ LANGS = {
 async def translate(
     interaction: discord.Interaction, text: str, language: app_commands.Choice[str]
 ):
-    await interaction.response.defer()  # 번역에 시간이 걸릴 수 있어서 먼저 응답
-    url = "https://translate.googleapis.com/translate_a/single"
-    params = {"client": "gtx", "sl": "auto", "tl": language.value, "dt": "t", "q": text}
+    await interaction.response.defer(thinking=True)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url, params=params, timeout=aiohttp.ClientTimeout(total=10)
-            ) as resp:
-                data = await resp.json(content_type=None)
-        result = "".join(part[0] for part in data[0] if part[0])
-        await interaction.followup.send(
-            f"**원문**: {text}\n**{language.name}**: {result}"
-        )
+        result = await translate_text(text, language.value)
     except Exception:
-        await interaction.followup.send("번역에 실패했어요. 잠시 후 다시 시도해주세요.")
+        print("번역에 실패했습니다: Google 번역 서버에 연결할 수 없습니다.")
+        await interaction.followup.send(
+            "번역 서버에 연결하지 못했어요. 잠시 후 다시 시도해주세요.",
+            ephemeral=True,
+        )
+        return
+
+    message = f"**원문**: {text}\n**{language.name}**: {result}"
+    for chunk in split_discord_message(message):
+        await interaction.followup.send(
+            chunk, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
 _synced = False
 
 
@@ -1431,10 +1504,8 @@ async def set_money(
     )
 
 
-# 유저끼리 송금: /송금 @멤버 금액
-@bot.tree.command(name="송금", description="다른 사람에게 내 현금을 보냅니다")
-@app_commands.describe(member="보낼 멤버", amount="보낼 금액")
-async def transfer(
+# 유저끼리 송금: /송금하기 @멤버 금액 (/송금도 호환 명령어로 제공)
+async def handle_transfer(
     interaction: discord.Interaction,
     member: discord.Member,
     amount: int,
@@ -1460,6 +1531,26 @@ async def transfer(
         f"{interaction.user.mention}님 -> {member.mention}님께 {fmt_won(amount)}을 보냈어요.\n"
         f"보낸 사람 현금: {fmt_won(sender_cash)} / 받은 사람 현금: {fmt_won(receiver_cash)}"
     )
+
+
+@bot.tree.command(name="송금하기", description="다른 사람에게 내 현금을 보냅니다")
+@app_commands.describe(member="보낼 멤버", amount="보낼 금액")
+async def transfer_money(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: int,
+):
+    await handle_transfer(interaction, member, amount)
+
+
+@bot.tree.command(name="송금", description="다른 사람에게 내 현금을 보냅니다 (호환 명령어)")
+@app_commands.describe(member="보낼 멤버", amount="보낼 금액")
+async def transfer(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    amount: int,
+):
+    await handle_transfer(interaction, member, amount)
 
 
 # 관리자: 종목 추가 /종목추가 이름 가격 [변동폭]
