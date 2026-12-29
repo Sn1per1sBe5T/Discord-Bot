@@ -149,7 +149,7 @@ def _paste_center(canvas: Image.Image, layer: Image.Image, center: tuple[int, in
 
 
 def render_bike_preview(parts: dict[str, str]) -> io.BytesIO:
-    """Create a clean side-view build mock-up using the transparent part assets."""
+    """Compose the actual transparent product photos into a build preview."""
     width, height = 1152, 640
     canvas = Image.new("RGBA", (width, height), (242, 245, 248, 255))
     draw = ImageDraw.Draw(canvas)
@@ -157,66 +157,36 @@ def render_bike_preview(parts: dict[str, str]) -> io.BytesIO:
         (24, 24, width - 24, height - 24), radius=28,
         fill=(250, 251, 252, 255), outline=(215, 222, 230, 255), width=2,
     )
-    draw.text((54, 43), "FIXIE BUILDER  /  PARTS PREVIEW", fill=(41, 51, 62, 255))
-    draw.line((54, 77, width - 54, 77), fill=(224, 229, 234, 255), width=2)
 
-    # Product cutouts have different camera angles, so the main bike is drawn
-    # as a consistent side-view geometry. The selected branded frame cutout is
-    # also shown in its own thumbnail; wheels, bars and saddle use their actual
-    # transparent product images at the corresponding build positions.
-    rear, front = (330, 438), (825, 438)
-    wheel = ImageOps.contain(_part_image(parts["wheel"]), (286, 286), Image.Resampling.LANCZOS)
-    _paste_center(canvas, wheel, rear)
-    _paste_center(canvas, wheel.copy(), front)
+    # The selected real frame photo is the main layer, not a small inset or a
+    # drawn substitute. All images are transparent product cutouts; the paired
+    # wheel photos sit behind it, followed by the selected saddle and bar.
+    frame = _part_image(parts["frame"])
+    frame.thumbnail((800, 430), Image.Resampling.LANCZOS)
+    frame_x = (width - frame.width) // 2
+    frame_y = 30
 
-    # Wheel guides are intentionally behind the frame and have no brake parts.
-    bb = (510, 416)
-    seat = (476, 226)
-    head_top, head_bottom = (670, 226), (690, 310)
-    saddle_mount, bar_mount = (474, 154), (688, 195)
-    color_map = {
-        "look_t20": (31, 39, 48), "tsunami": (32, 42, 50), "wiawis_txt": (26, 29, 33),
-        "engine11_ird": (35, 39, 42), "cinelli": (73, 70, 65), "leader_cure": (35, 39, 43),
-        "dosnoventa": (232, 91, 58), "unknown": (28, 36, 43), "constantine": (37, 38, 45),
-    }
-    frame_color = color_map.get(parts["frame"], (32, 42, 50))
-    highlight = tuple(min(255, channel + 46) for channel in frame_color)
-    tubes = [
-        (rear, seat), (seat, bb), (bb, rear),
-        (seat, head_top), (bb, head_bottom), (head_top, head_bottom),
-        (head_bottom, front), (seat, saddle_mount), (head_top, bar_mount),
-    ]
-    for start, end in tubes:
-        draw.line((start, end), fill=(27, 34, 42, 255), width=25, joint="curve")
-        draw.line((start, end), fill=(*frame_color, 255), width=17, joint="curve")
-        draw.line((start, end), fill=(*highlight, 255), width=2, joint="curve")
+    axle_span = frame.width * 0.92
+    wheel_diameter = max(240, min(330, round(axle_span * 0.54)))
+    wheel = ImageOps.contain(_part_image(parts["wheel"]), (wheel_diameter, wheel_diameter), Image.Resampling.LANCZOS)
+    rear_center = (round(frame_x + frame.width * 0.03), 420)
+    front_center = (round(frame_x + frame.width * 0.96), 420)
+    _paste_center(canvas, wheel, rear_center)
+    _paste_center(canvas, wheel.copy(), front_center)
 
-    # A simple crank and chainring detail helps read as a fixed-gear silhouette.
-    draw.ellipse((bb[0] - 24, bb[1] - 24, bb[0] + 24, bb[1] + 24),
-                 fill=(250, 251, 252, 255), outline=(45, 53, 62, 255), width=7)
-    draw.ellipse((bb[0] - 5, bb[1] - 5, bb[0] + 5, bb[1] + 5), fill=(45, 53, 62, 255))
-    draw.line((bb, (548, 429)), fill=(56, 63, 70, 255), width=5)
-    draw.line(((548, 429), (558, 429)), fill=(56, 63, 70, 255), width=5)
+    canvas.alpha_composite(frame, (frame_x, frame_y))
 
-    # Actual selected saddle and handlebar cutouts, resized for the mock frame.
+    # Keep cockpit pieces independent so changing the dropdown changes the
+    # photographed bar/saddle parts in the preview. Brakes are not added.
     saddle = _part_image(parts.get("saddle", "saddle_basic"))
     saddle.thumbnail((160, 76), Image.Resampling.LANCZOS)
-    _paste_center(canvas, saddle, (saddle_mount[0] + 1, saddle_mount[1] - 10))
+    saddle_anchor = (round(frame_x + frame.width * 0.34), round(frame_y + frame.height * 0.33))
+    _paste_center(canvas, saddle, saddle_anchor)
+
     bars = _part_image(parts["handlebar"])
-    bars.thumbnail((170, 112), Image.Resampling.LANCZOS)
-    _paste_center(canvas, bars, (bar_mount[0] + 18, bar_mount[1] - 17))
-
-    # Show the selected branded frame image as an inset reference without
-    # forcing a perspective product shot to distort the bike silhouette.
-    card = (922, 105, 1096, 250)
-    draw.rounded_rectangle(card, radius=14, fill=(255, 255, 255, 255), outline=(215, 222, 230, 255), width=2)
-    frame = ImageOps.contain(_part_image(parts["frame"]), (150, 112), Image.Resampling.LANCZOS)
-    _paste_center(canvas, frame, ((card[0] + card[2]) // 2, (card[1] + card[3]) // 2 - 5))
-    draw.text((card[0] + 13, card[3] - 22), "SELECTED FRAME", fill=(72, 82, 93, 255))
-
-    # Keep the wheel hubs on top of all the frame tubes.
-    for cx, cy in (rear, front):
-        draw.ellipse((cx - 6, cy - 6, cx + 6, cy + 6), fill=(43, 52, 62, 255), outline=(240, 243, 246, 255), width=2)
+    bars.thumbnail((180, 115), Image.Resampling.LANCZOS)
+    bar_anchor = (round(frame_x + frame.width * 0.76), round(frame_y + frame.height * 0.38))
+    _paste_center(canvas, bars, bar_anchor)
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)
