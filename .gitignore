@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+stock_data.json
+image-search/
+assets/bikes/preview_*.png
+assets/bikes/_qa.png

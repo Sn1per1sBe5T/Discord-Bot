@@ -46,6 +46,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+from bike_commands import BikePriceModal, configure_bike_commands, register_bike_commands
 
 # 환경변수에서 봇 토큰을 읽어요. 붙여넣을 때 섞여 들어간 줄바꿈/공백/따옴표 같은 눈에 안 보이는 글자는 지워요.
 _raw_token = os.getenv("DISCORD_TOKEN") or ""
@@ -1112,6 +1113,9 @@ def ensure_guild(data: dict, guild_id) -> dict:
         for name, price, vol in DEFAULT_STOCKS:
             g["stocks"][name] = new_stock(price, vol)
         guilds[str(guild_id)] = g
+    # These namespaces are additive so existing stock-game save files stay valid.
+    g.setdefault("bike_prices", {})
+    g.setdefault("bike_players", {})
     return g
 
 
@@ -1654,10 +1658,15 @@ async def stock_reset(interaction: discord.Interaction, confirm: str):
         await interaction.response.send_message("확인 칸에 `초기화`라고 입력해야 해요. 아무것도 바뀌지 않았어요.", ephemeral=True)
         return
     data = load_stock_data()
-    data.setdefault("guilds", {}).pop(str(interaction.guild_id), None)
-    ensure_guild(data, interaction.guild_id)
+    g = ensure_guild(data, interaction.guild_id)
+    g["stocks"] = {}
+    for name, price, vol in DEFAULT_STOCKS:
+        g["stocks"][name] = new_stock(price, vol)
+    g["players"] = {}
+    g["last_event"] = ""
+    # 픽시 소유물과 서버별 부품 시세는 주식 초기화와 별도로 유지합니다.
     save_stock_data(data)
-    await interaction.response.send_message("주식 게임을 처음 상태로 되돌렸어요. 모두의 돈과 주식이 초기화됐어요.")
+    await interaction.response.send_message("주식 게임을 처음 상태로 되돌렸어요. 현금과 주식만 초기화했고 픽시와 부품 시세는 유지했어요.")
 
 
 # 없는 !명령어(예: !ㅈㅅ)를 쳐도 오류 로그가 뜨지 않게 무시
@@ -1758,6 +1767,7 @@ def build_dev_panel_embed() -> discord.Embed:
     embed.add_field(name="🔄 명령어 동기화", value="슬래시 명령어를 다시 동기화", inline=False)
     embed.add_field(name="📢 채널 메시지 보내기", value="지정한 채널에 봇으로 메시지 전송", inline=False)
     embed.add_field(name="💰 현금 설정", value="특정 유저의 현금을 설정 (서버/유저 ID 필요)", inline=False)
+    embed.add_field(name="🚲 픽시 시세 설정", value="현재 서버의 픽시 부품 기본 가격 변경", inline=False)
     embed.add_field(name="🚪 로그아웃", value="개발자 모드 해제", inline=False)
     embed.set_footer(text="이 패널은 본인에게만 보입니다. 비밀번호를 아는 사람은 누구나 로그인할 수 있어요.")
     return embed
@@ -1941,6 +1951,10 @@ class DevPanelView(discord.ui.View):
     async def set_cash_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(DevSetCashModal())
 
+    @discord.ui.button(label="픽시 시세 설정", style=discord.ButtonStyle.secondary, emoji="🚲", row=1)
+    async def bike_price_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(BikePriceModal())
+
     @discord.ui.button(label="로그아웃", style=discord.ButtonStyle.danger, emoji="🚪")
     async def logout_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         DEV_USERS.discard(interaction.user.id)
@@ -1977,6 +1991,17 @@ async def dev_logout(interaction: discord.Interaction):
         return
     DEV_USERS.discard(interaction.user.id)
     await interaction.response.send_message("✅ 개발자 모드를 로그아웃했어요.", ephemeral=True)
+
+
+configure_bike_commands(
+    load_stock_data=load_stock_data,
+    save_stock_data=save_stock_data,
+    ensure_guild=ensure_guild,
+    ensure_player=ensure_player,
+    fmt_won=fmt_won,
+    is_dev=is_dev,
+)
+register_bike_commands(bot)
 
 
 if __name__ == "__main__":
